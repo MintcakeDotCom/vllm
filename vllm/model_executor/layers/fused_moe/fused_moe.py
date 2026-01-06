@@ -5,6 +5,7 @@
 import functools
 import json
 import os
+import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -55,8 +56,105 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
 from vllm.utils.torch_utils import direct_register_custom_op, is_torch_equal_or_newer
+import vllm
 
 logger = init_logger(__name__)
+
+
+# Env-gated MOE routing logger.
+class _MoELogger:
+    _lock = threading.Lock()
+    _file = None
+    _path = None
+    _layer_filter = None
+    _logged_first_layer = False
+
+    @classmethod
+    def init(cls, topk_ids: torch.Tensor | None = None) -> None:
+        if cls._file is not None:
+            return
+        path = os.environ.get("VLLM_LOG_MOE")
+        if not path:
+            return
+        try:
+            # Line-buffered append mode
+            cls._file = open(path, "a", buffering=1, encoding="utf-8")
+            cls._path = path
+            cls._layer_filter = os.environ.get("VLLM_LOG_MOE_LAYER")
+            header = {
+                "type": "meta",
+                "model_id": os.getenv("VLLM_MODEL_ID"),
+                "vllm_version": vllm.__version__,
+                "torch_version": torch.__version__,
+                "device": "cpu",
+                "seed": 1234,
+                "layers_logged": cls._layer_filter,
+                "top_k": topk_ids.size(1),
+            }
+            cls._file.write(json.dumps(header) + "\n")
+        except Exception:
+            # Fail silently to avoid impacting model execution
+            cls._file = None
+
+    @classmethod
+    def enabled(cls) -> bool:
+        return cls._file is not None
+
+    @classmethod
+    def should_log_layer(cls, layer_name: str) -> bool:
+        # If a layer filter is provided, require it to be a substring of layer_name
+        if cls._layer_filter:
+            return cls._layer_filter in layer_name
+        # If no filter provided, only log the first encountered layer
+        if not cls._logged_first_layer:
+            cls._logged_first_layer = True
+            return True
+        return False
+
+    @classmethod
+    def log_records(cls, layer_name: str, topk_weights: torch.Tensor, topk_ids: torch.Tensor) -> None:
+        if cls._file is None:
+            return
+        # Ensure tensors moved to CPU and converted
+        try:
+            with cls._lock:
+                M = topk_ids.size(0)
+                topk = topk_ids.size(1)
+                # Convert to CPU numpy for fast iteration
+                ids_cpu = topk_ids.detach().cpu().numpy()
+                if topk_weights is not None:
+                    weights_cpu = (
+                        topk_weights.detach().cpu().numpy()
+                    )
+                else:
+                    weights_cpu = None
+
+                for token_idx in range(M):
+                    rec = {
+                        "layer": layer_name,
+                        "token_idx": int(token_idx),
+                        "topk_ids": [int(x) for x in ids_cpu[token_idx].tolist()],
+                    }
+                    if weights_cpu is not None:
+                        rec["topk_weights"] = [float(x) for x in weights_cpu[token_idx].tolist()]
+                    cls._file.write(json.dumps(rec) + "\n")
+        except Exception:
+            # Don't propagate logging errors
+            return
+
+
+def maybe_init_moe_logger():
+    _MoELogger.init()
+
+
+def maybe_log_moe_routing(layer_name: str, topk_weights: torch.Tensor | None, topk_ids: torch.Tensor) -> None:
+    if _MoELogger._file is None:
+        _MoELogger.init(topk_ids)
+    if not _MoELogger.enabled():
+        return
+    if not _MoELogger.should_log_layer(layer_name):
+        return
+    _MoELogger.log_records(layer_name, topk_weights, topk_ids)
 
 
 @triton.jit

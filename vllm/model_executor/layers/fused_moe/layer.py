@@ -66,6 +66,10 @@ else:
 
     eplb_map_to_physical_and_record = _eplb_map_to_physical_and_record
 from vllm.model_executor.layers.fused_moe.fused_moe import GroupedTopk
+from vllm.model_executor.layers.fused_moe.fused_moe import (
+    maybe_log_moe_routing,
+    maybe_init_moe_logger,
+)
 
 if current_platform.is_tpu():
     from .moe_pallas import fused_moe as fused_moe_pallas
@@ -1632,6 +1636,13 @@ class FusedMoE(CustomOp):
             topk_ids = topk_ids.to(dtype=indices_type)
 
         assert topk_ids.dtype == indices_type or indices_type is None
+
+        # Initialize MOE logger only when enabled (default behavior unchanged otherwise)
+        try:
+            maybe_init_moe_logger()
+            maybe_log_moe_routing(self.layer_name, topk_weights, topk_ids)
+        except Exception:
+            pass
 
         return topk_weights, topk_ids
 
